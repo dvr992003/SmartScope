@@ -291,10 +291,11 @@ class ReportPanel(APIView):
             context = dict()
             context['grid'] = grid
             context['tagsFeatureFlag'] = settings.TAGS_FEATURE_FLAG
-            protocol = load_protocol(file=grid.protocol)
-            context['protocol'] = protocol.name
-            pipeline_data = load_preprocessing_pipeline(Path(grid.directory, 'preprocessing.json'))
-            context['pipeline'] = PREPROCESSING_PIPELINE_FACTORY[pipeline_data.pipeline].verbose_name
+            if settings.SMARTSCOPE_ROLE != 'archive':
+                protocol = load_protocol(file=grid.protocol)
+                context['protocol'] = protocol.name
+                pipeline_data = load_preprocessing_pipeline(Path(grid.directory, 'preprocessing.json'))
+                context['pipeline'] = PREPROCESSING_PIPELINE_FACTORY[pipeline_data.pipeline].verbose_name
             context['useMicroscope'] = settings.USE_MICROSCOPE
             context['showHighmag'] = settings.SHOW_HIGHMAG
             context['isArchive'] = settings.SMARTSCOPE_ROLE == 'archive'
