@@ -3,7 +3,7 @@ Optimize + import a SmartScope grid export into THIS (archive-role) instance.
 
 For one grid export it:
   1. reads the export YAML from a source working directory and upgrades older
-     export formats (pre-2025-06) to the current one,
+     export formats (pre-2025-06 layout, pre-0.11 semantics) to the current one,
   2. ANONYMIZES System A's identity (who / where / when / which machine),
   3. imports the depurated metadata into this instance's database,
   4. copies the PNGs (atlas, squares, holes and high-mag) into the optimized store,
@@ -155,6 +155,37 @@ def _upgrade_legacy_export(data: dict) -> dict:
     return stats
 
 
+
+def _version_tuple(version) -> tuple:
+    """'0.9.3.1' -> (0, 9); '0.11.0-261118' -> (0, 11); unknown -> (0, 0)."""
+    m = re.match(r"\s*(\d+)\.(\d+)", str(version or ""))
+    return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+
+
+def _upgrade_pre_0_11_semantics(data: dict) -> bool:
+    """Apply the SmartScope 0.11 data migrations to an export written by an older version.
+
+    Mirrors migrations 0036/0037 of the API app, which only fix rows already in the
+    database, not exports imported afterwards:
+      * squares_num / holes_per_square: 0 used to mean "all"; since 0.11 -1 means all
+        and 0 means none.
+      * collection_mode: backfilled as 'collection' when holes_per_square <= 0, else
+        'screening'.
+    Returns True if anything changed.
+    """
+    if _version_tuple(data.get("session_id", {}).get("version")) >= (0, 11):
+        return False
+    changed = False
+    params = data.get("params_id") or {}
+    for key in ("squares_num", "holes_per_square"):
+        if params.get(key) == 0:
+            params[key] = -1
+            changed = True
+    if not data.get("collection_mode") and params.get("holes_per_square") is not None:
+        data["collection_mode"] = "collection" if params["holes_per_square"] <= 0 else "screening"
+        changed = True
+    return changed
+
 def _find_existing_session(session_data: dict):
     from Smartscope.core.models import ScreeningSession
 
@@ -216,6 +247,8 @@ def optimize_import(export_yaml: str,
     if stats["renamed"] or stats["dropped_duplicate_hm"]:
         print(f"Legacy export upgraded: {stats['renamed']} 'targets' keys renamed, "
               f"{stats['dropped_duplicate_hm']} duplicated high-mags dropped.", flush=True)
+    if _upgrade_pre_0_11_semantics(data):
+        print("Pre-0.11 export: 'select all' sentinel (0 -> -1) and collection_mode updated.", flush=True)
 
     raw_session = data["session_id"]
 
