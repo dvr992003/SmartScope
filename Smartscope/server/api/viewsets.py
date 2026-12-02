@@ -31,13 +31,10 @@ from Smartscope.server.lib.worker_jobs import send_to_worker
 
 from Smartscope.core.models.models_actions import targets_methods
 from Smartscope.core.db_manipulations import viewer_only
-from Smartscope.core.cache import save_json_from_cache
 from Smartscope.core.models import *
 from Smartscope.core.settings.worker import PLUGINS_FACTORY
 from Smartscope.core.main_commands import check_pause
-
-import zipfile
-from rest_framework_yaml.renderers import YAMLRenderer
+from Smartscope.server.service.collection_params import update_collection_params
 
 logger = logging.getLogger(__name__)
 
@@ -66,7 +63,7 @@ class GeneralActionsMixin:
         logger.debug(queryset)
         queryset.delete()
         return Response(status=rest_status.HTTP_204_NO_CONTENT)
-
+    
     @action(detail=False, methods=['post'])
     def post_many(self, request, *args, **kwargs):
         logger.debug('Received post_many request')
@@ -84,7 +81,7 @@ class GeneralActionsMixin:
         except Exception as err:
             logger.exception(f'Error while posting many, {err}.')
             return Response(serializer.errors, status=rest_status.HTTP_400_BAD_REQUEST)
-
+        
 class ExtraActionsMixin:
 
     def load(self, request, **kwargs):
@@ -92,11 +89,11 @@ class ExtraActionsMixin:
         serializer = SvgSerializer(instance=obj, context={'request': request})
         context = serializer.data
         return Response(serializer.data, template_name='mapcard.html')
-
+    
     def get_card_context(self,instance,request,**kwargs):
         if isinstance(instance, HighMagModel):
             return {}
-
+        
         context = {
             'instance': instance,
             'targets_methods': targets_methods(instance),
@@ -143,6 +140,22 @@ class ExtraActionsMixin:
         response = FileResponse(img, content_type='image/*', as_attachment=True, filename=name)
         return response
 
+    @ action(detail=True, methods=['get'])
+    def image(self, request, **kwargs):
+        """Serve a target's png/webp or CTF image inline so cards can load it lazily by URL."""
+        kind = request.query_params.get('kind', 'png')
+        instance = self.get_object()
+        getters = {'png': lambda: instance.png, 'ctf': lambda: instance.ctf_img}
+        if kind not in getters:
+            return Response(dict(detail=f'Unknown image kind {kind}'), status=rest_status.HTTP_400_BAD_REQUEST)
+        path = str(getters[kind]())
+        if not os.path.isfile(path):
+            return Response(dict(detail='Image not found'), status=rest_status.HTTP_404_NOT_FOUND)
+        content_type = 'image/webp' if path.lower().endswith('.webp') else 'image/png'
+        response = FileResponse(open(path, 'rb'), content_type=content_type)
+        response['Cache-Control'] = 'private, max-age=86400'
+        return response
+
 
 
 
@@ -177,7 +190,7 @@ class TargetRouteMixin:
             return self.get_paginated_response(serializer.data)
         serializer = self.get_serializer(queryset, many=True)
         return Response(serializer.data)
-
+        
         serializer = self.get_serializer(page, many=True)
         return self.get_paginated_response(serializer.data)
 
@@ -191,7 +204,7 @@ class TargetRouteMixin:
             self.perform_create(serializer)
         headers = self.get_success_headers(serializer.data)
         return Response(serializer.data, status=status.HTTP_201_CREATED, headers=headers)
-
+    
     @ action(detail=False, methods=['get'], url_path='scipion_plugin')
     def scipion_plugin(self, request, *args, **kwargs):
         reset_queries()
@@ -223,8 +236,8 @@ class TargetRouteMixin:
         except Exception as err:
             logger.exception(f'Error while posting many, {err}.')
             return Response(serializer.errors, status=rest_status.HTTP_400_BAD_REQUEST)
-
-    @action(detail=False, methods=['patch'])
+        
+    @action(detail=False, methods=['patch'])    
     def update_many(self,request, *args, **kwargs):
         logger.debug('Received update_many request')
         logger.debug(request.data)
@@ -241,11 +254,11 @@ class TargetRouteMixin:
         except Exception as err:
             logger.exception(f'Error while updating many, {err}.')
             return Response(err, status=rest_status.HTTP_400_BAD_REQUEST)
-
+        
     def detailed_patch(self,request,*args,**kwargs):
         return self.partial_update(request, *args, **kwargs)
 
-
+          
 
 class UserViewSet(viewsets.ModelViewSet, GeneralActionsMixin,):
     """
@@ -360,10 +373,22 @@ class ScreeningSessionsViewSet(viewsets.ModelViewSet, GeneralActionsMixin,):
 
         if process is not None:
             if process.status == 'running':
-                return Response({'isRunning': True, 'pid': process.PID, 'status': process.status})
+                return Response({
+                            'isRunning': True, 
+                            'pid': process.PID, 
+                            'status': process.status, 
+                            'start': process.start_time, 
+                            'end': process.end_time
+                        })
             else:
-                return Response({'isRunning': False, 'pid': process.PID, 'status': process.status})
-        return Response({'isRunning': False, 'pid': None, 'status': None})
+                return Response({
+                            'isRunning': False, 
+                            'pid': process.PID, 
+                            'status': process.status,
+                            'start': process.start_time, 
+                            'end': process.end_time
+                        })
+        return Response({'isRunning': False, 'pid': None, 'status': None, 'start': None, 'end': None})
 
     @ action(detail=True, methods=['put'])
     def pause_between_grids(self, request, **kwargs):
@@ -404,8 +429,11 @@ class ScreeningSessionsViewSet(viewsets.ModelViewSet, GeneralActionsMixin,):
     @ action(detail=True, methods=['post'], )
     def force_kill(self, request, **kwargs):
         self.object = self.get_object()
+        process = self.object.process_set.first()
         logger.info('stopping')
         out, err = send_to_worker(self.object.microscope_id.worker_hostname, 'pkill', arguments=['-f', self.object.pk])
+        process.status = 'killed'
+        process.save()
         return Response(dict(out=out, err=err))
 
     @ action(detail=True, methods=['post'], )
@@ -416,13 +444,13 @@ class ScreeningSessionsViewSet(viewsets.ModelViewSet, GeneralActionsMixin,):
             os.path.join('/tmp/', f'{self.object.microscope_id.pk}.lock')], communicate=True)
         logger.info(f'OUTPUT: {out}\nERROR: {err}')
         return Response(dict(out=out, err=err))
-
+    
     @action(detail=True, methods=['get'])
     def download_logs(self, request, pk=None):
         """
-        Handles the download of specific log files ('run.out' or 'proc.out')
-        for a given session. The file type is determined by the 'file_type'
-        parameter in the request. If the file exists, it is served as an
+        Handles the download of specific log files ('run.out' or 'proc.out') 
+        for a given session. The file type is determined by the 'file_type' 
+        parameter in the request. If the file exists, it is served as an 
         attachment for download; otherwise, a 404 error is raised.
 
         Args:
@@ -435,7 +463,7 @@ class ScreeningSessionsViewSet(viewsets.ModelViewSet, GeneralActionsMixin,):
         Raises:
             Http404: If the file type is invalid or the file does not exist.
         """
-        # Get the session instance
+        # Get the session instance 
         session = self.get_object()
 
         # Determine the file based on the 'file_type' parameter in the request
@@ -455,8 +483,8 @@ class ScreeningSessionsViewSet(viewsets.ModelViewSet, GeneralActionsMixin,):
             return FileResponse(open(file_path, 'rb'), as_attachment=True, filename=filename)
         else:
             raise Http404("File not found")
-
-
+        
+        
 
     def read_file(self, name, start_line=-100):
         try:
@@ -550,28 +578,13 @@ class AutoloaderGridViewSet(viewsets.ModelViewSet, GeneralActionsMixin, ExtraAct
     @ action(detail=True, methods=['patch'])
     def editcollectionparams(self, request, **kwargs):
         obj = self.get_object()
-        data = request.data
+        data = request.data.copy()
         logger.debug(data)
-        try:
-            form_params = GridCollectionParamsForm(data)
-            if form_params.is_valid():
-                multishot_per_hole_id = form_params.cleaned_data.pop('multishot_per_hole_id')
-                # preprocessing_pipeline_id = form_params.cleaned_data.pop('preprocessing_pipeline_id')
-                if multishot_per_hole_id != "":
-                    save_json_from_cache(multishot_per_hole_id, obj.directory,'multishot')
-                # if preprocessing_pipeline_id != "":
-                #     save_json_from_cache(preprocessing_pipeline_id,obj.directory,'preprocessing')
-                params, created = GridCollectionParams.objects.get_or_create(**form_params.cleaned_data)
-                logger.debug(f'Params newly created: {created}')
-                obj.params_id = params
-                obj.save()
-                return Response(dict(success=True))
-            else:
-                logger.debug(f'Form invalid , {form_params}.')
-                return Response(dict(success=False))
-        except Exception as err:
-            logger.exception(f'Error while updating parameters, {err}.')
-            return Response(dict(success=False))
+        result = update_collection_params(obj, data)
+        if not result.get('success', False):
+            return Response(result, status=400)
+        return Response(result)
+
 
     @action(detail=True, methods=['post'])
     def write_grid_geometry(self, request, pk=None):
@@ -622,31 +635,6 @@ class AutoloaderGridViewSet(viewsets.ModelViewSet, GeneralActionsMixin, ExtraAct
         self.serializer_class = ExportMetaSerializer
         serializer = self.get_serializer(obj, many=False)
         return Response(data=serializer.data)
-
-    @action(detail=True, methods=['get'], url_path='export_optimized')
-    def export_optimized(self, request, *args, **kwargs):
-        obj = self.get_object()
-        try:
-            grid_dir = obj.directory
-        except Exception:
-            grid_dir = None
-        buffer = io.BytesIO()
-        with zipfile.ZipFile(buffer, 'w', zipfile.ZIP_STORED) as zf:
-            yaml_path = os.path.join(grid_dir, 'export.yaml') if grid_dir else None
-            if yaml_path and os.path.isfile(yaml_path):
-                zf.write(yaml_path, 'export.yaml')  # rápido: fichero del store
-            else:
-                zf.writestr('export.yaml',
-                            YAMLRenderer().render(data=ExportMetaSerializer(instance=obj).data))  # fallback: serializa
-            pngs_dir = os.path.join(grid_dir, 'pngs') if grid_dir else None
-            if pngs_dir and os.path.isdir(pngs_dir):
-                for fname in sorted(os.listdir(pngs_dir)):
-                    fpath = os.path.join(pngs_dir, fname)
-                    if os.path.isfile(fpath):
-                        zf.write(fpath, arcname=os.path.join('pngs', fname))
-        buffer.seek(0)
-        filename = f'{obj.session_id.working_directory}_{obj.position}_{obj.name}.zip'
-        return FileResponse(buffer, as_attachment=True, filename=filename, content_type='application/zip')
     
 
     @action(detail=True, methods=['get'])
@@ -831,11 +819,12 @@ class HoleModelViewSet(viewsets.ModelViewSet, GeneralActionsMixin, ExtraActionsM
         obj = self.get_object()
         self.renderer_classes = [TemplateHTMLRenderer]
 
+        base_qs = HighMagModel.objects.select_related('hole_id', 'grid_id__session_id')
         if obj.bis_group is None:
-            queryset = list(HighMagModel.objects.filter(hole_id=kwargs['pk'], status='completed'))
+            queryset = list(base_qs.filter(hole_id=kwargs['pk'], status='completed'))
         else:
-            queryset = list(HighMagModel.objects.filter(grid_id=obj.grid_id,
-                                                        hole_id__bis_group=obj.bis_group, status='completed').order_by('hole_id__number','number'))
+            queryset = list(base_qs.filter(grid_id=obj.grid_id,
+                                           hole_id__bis_group=obj.bis_group, status='completed').order_by('hole_id__number','number'))
         context = {}
         classifier = get_request_param(request, 'squareMethod', 'Micrographs curation')
         logger.info(f'Loading HighMag cards with \'{classifier}\' classifier')
@@ -843,7 +832,10 @@ class HoleModelViewSet(viewsets.ModelViewSet, GeneralActionsMixin, ExtraActionsM
         response_context= dict(cards=[])
         for hole in queryset:
             context['hole']=hole
-            context['svg'] = hole.svg().as_svg()
+            # images are referenced by URL and lazy-loaded by the browser instead of base64-embedded
+            context['svg'] = hole.svg(href=hole.image_url('png')).as_svg()
+            context['ctf_url'] = hole.image_url('ctf')
+            # request is needed so context processors (isArchive) reach the template
             response_context['cards'].append(render_to_string('holecard.html', context, request=request))
         resp = SimpleTemplateResponse(context=response_context, content_type='text/html', template='holecards.html')
         logger.debug(resp)

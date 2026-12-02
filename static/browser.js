@@ -9,7 +9,6 @@ $(document).ready(async function () {
     toggleSearchBar('sidebarSessions')
     toggleCheckboxLabel()
     initBrowser()
-    syncArchiveSidebar()
     adjustThirdSection()
     $(window).on('resize', adjustThirdSection)
 })
@@ -23,12 +22,11 @@ document.addEventListener('htmx:historyRestore', async function() {
     selected()
     toggleCheckboxLabel()
     initBrowser()
-    lastArchiveInBrowser = null
-    syncArchiveSidebar()
     adjustThirdSection()
 })
 
 function initBrowser() {
+    console.log('typing: init browser')
     // ---- Sidebar collapse ----
     initSidebarCollapse()
 
@@ -110,11 +108,6 @@ function initBrowser() {
         pushState()
     })
 
-    // ---- microscopeActivity / sessionHistory collapse sidebar ----
-    document.querySelectorAll('#microscopeActivity, #sessionHistory').forEach(btn => {
-        btn.removeEventListener('click', collapseSidebar)
-        btn.addEventListener('click', collapseSidebar)
-    })
 }
 
 function initTooltips() {
@@ -134,18 +127,24 @@ function hideAllTooltips() {
 
 function initSidebarCollapse() {
   $('#sidebarCollapse').off('click.collapse').on('click.collapse', function () {
+    // e.preventDefault()
     hideAllTooltips()
     const isExpanded = parseInt($('#sidebar-container').css('width')) > 0
+    console.log('InitSidebar: ', isExpanded)
+    const hasBrowserState = ['group', 'session_id', 'grid_id'].some(
+        key => currentState[key] !== undefined
+    )
+
+    if (!hasBrowserState && !isExpanded) {
+        // not on browser page, sidebar closed -> navigate to browser page
+        // setSidebarOpen(true) will be called on DOMContentLoaded
+        window.location.href = $(this).attr('href')
+        return
+    }
+
+    // all other cases just toggle
     setSidebarOpen(!isExpanded)
   })
-}
-
-function collapseSidebar() {
-  const isExpanded = $(sidebarNav).hasClass('show');
-  if (isExpanded) {
-    hideAllTooltips()
-    setSidebarOpen(false)
-  }
 }
 
 function setSidebarOpen(open) {
@@ -160,19 +159,6 @@ function setSidebarOpen(open) {
         $('#sidebar-resizer').hide()
     }
 }
-
-let lastArchiveInBrowser = null
-
-function syncArchiveSidebar() {
-    if (document.getElementById('sideNav')?.dataset.archive !== 'true') return
-    const inBrowser = window.location.pathname.startsWith('/sessions_history')
-    if (inBrowser === lastArchiveInBrowser) return
-    lastArchiveInBrowser = inBrowser
-    setSidebarOpen(!inBrowser)
-}
-
-document.addEventListener('htmx:pushedIntoHistory', syncArchiveSidebar)
-document.addEventListener('htmx:afterSettle', syncArchiveSidebar)
 
 function getScrollMaxHeight($section, sectionHeight) {
     const titleHeight = $section.find('.sidebar-separator-title').outerHeight(true) || 0

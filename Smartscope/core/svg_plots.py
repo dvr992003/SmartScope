@@ -362,16 +362,25 @@ def drawMediumMag(hole, targets, display_type, method, **kwargs) -> draw.Drawing
 def _append_image_if_available(d, x, y, w, h, obj):
     """Append the object's PNG only when the file actually exists.
 
-    The optimized archive stores no high-mag images, so obj.png can point at a
-    file that was never copied; draw.Image would raise FileNotFoundError.
+    The optimized archive may lack some images (e.g. skipped targets), so obj.png
+    can point at a file that was never copied; draw.Image would raise
+    FileNotFoundError when embedding it.
     """
     if obj.is_aws or (obj.png and os.path.isfile(obj.png)):
         d.append(draw.Image(x, y, w, h, path=obj.png, embed=not obj.is_aws))
 
 
-def drawHighMag(highmag) -> draw.Drawing:
+class LazyImage(draw.DrawingBasicElement):
+    """<image> with its URL in data-href; the frontend sets href once it scrolls into view."""
+    TAG_NAME = 'image'
+
+
+def drawHighMag(highmag, href=None) -> draw.Drawing:
     d = draw.Drawing(highmag.shape_y, highmag.shape_x, id=f'{highmag.name}-svg', displayInline=False, style_='height: 100%; width: 100%')
-    _append_image_if_available(d, 0, 0, d.width, d.height, highmag)
+    if href is None:
+        _append_image_if_available(d, 0, 0, d.width, d.height, highmag)
+    else:
+        d.append(LazyImage(x=0, y=0, width=d.width, height=d.height, data_href=href, class_='lazyHm'))
     d.append(add_scale_bar(highmag.pixel_size, d.width, d.height, id_type=highmag.name))
     return d
 

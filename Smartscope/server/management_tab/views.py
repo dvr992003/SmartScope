@@ -1,18 +1,31 @@
+import io
 import json
 import logging
+import tempfile
+import zipfile
+import shutil
 from zoneinfo import ZoneInfo
 from datetime import datetime
+from pathlib import Path
+import pandas as pd
 
 from django.shortcuts import render
 from django.db.models import Q, Prefetch, Avg, Max, Min, Count, Case, When, Value, CharField
+from django.http import HttpResponse
+from django.contrib.auth.decorators import login_required
+from django.shortcuts import get_object_or_404
 
 from rest_framework.views import APIView
 from rest_framework.response import Response
+from rest_framework.permissions import IsAdminUser, IsAuthenticated
+from rest_framework import status
 
 from .serializers import SessionSerializer
 from Smartscope.core.models.screening_session import ScreeningSession
 from Smartscope.core.models.grid import AutoloaderGrid
 from Smartscope.core.settings import server_docker
+from Smartscope.core.main_commands import export_session
+from Smartscope.server.api.permissions import HasGroupPermission
 # from core.models import Product
 from django.conf import settings
 from rest_framework.exceptions import PermissionDenied
@@ -21,8 +34,6 @@ from django.db.models import OuterRef, Subquery, IntegerField
 from django.db.models.functions import Coalesce
 from Smartscope.core.models.square import SquareModel
 from Smartscope.core.models.hole import HoleModel
-import tempfile, zipfile
-from pathlib import Path
 from django.http import FileResponse
 
 logger = logging.getLogger(__name__)
@@ -53,12 +64,47 @@ FILTER_FIELD_MAP = {
     "detector": "detector_id__detector_model",
 }
 
+
+class EmptySessionError(Exception):
+    """Session doesn't have valid grids exported."""
+    pass
+
+
+def _build_session_zip(session_id, tmp_dir):
+    """
+    Runs export_session into tmp_dir, then zips its contents into an
+    in-memory buffer. Returns the buffer (positioned at 0).
+
+    Raises:
+        EmptySessionError: export_session completed but produced no files.
+        Exception: export_session itself raised (re-raised with context).
+    """
+    try:
+        export_session(session_id, export_to=tmp_dir)
+    except Exception as err:
+        raise Exception(
+            f"export_session raised while exporting session {session_id} with error"
+        ) from err
+
+    tmp_path = Path(tmp_dir)
+    files = [p for p in tmp_path.rglob("*") if p.is_file()]
+    if not files:
+        logger.warning(f"export_session produced no files for session {session_id}")
+        raise EmptySessionError()
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as zf:
+        for f in files:
+            zf.write(f, arcname=f.relative_to(tmp_path))
+    buffer.seek(0)
+    return buffer
+
+
+@login_required
 def table_view(request):
-    if request.headers.get('HX-Request'):
-        return render(request, "management_table.html")
-    return render(request, 'autoscreenViewer/auto_screen_viewer.html', {
-        'initial_partial': 'management_table.html',
-    })
+    # Archive role uses its own per-grid browser; the acquisition page stays as upstream ships it.
+    template = "archive_table.html" if _is_archive() else "management_table.html"
+    return render(request, template)
 
 def utc_time_conversion(date: str,):
     try:
@@ -80,7 +126,7 @@ def _completed_count(model):
     ), 0)
 
 class SessionsListView(APIView):
-    # permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
         queryset = (ScreeningSession.objects
@@ -95,7 +141,7 @@ class SessionsListView(APIView):
                         grid_bad=Count("autoloadergrid__quality", filter=Q(autoloadergrid__quality='bad'))
                     ).annotate(
                         session_type=Case(
-                            When(avg_holes_per_square=0, then=Value('collection')),
+                            When(avg_holes_per_square=-1, then=Value('collection')),
                             When(avg_holes_per_square__isnull=True, then=Value('unknown')),
                             default=Value('screening'),
                             output_field=CharField()
@@ -282,3 +328,124 @@ class GridsExportView(APIView):
         filename = f"smartscope_export_{qs.count()}grids{suffix}.zip"
         return FileResponse(buf, as_attachment=True, filename=filename,
                             content_type="application/zip")
+
+class SessionExportView(SessionsListView):
+    permission_classes = [IsAdminUser]
+
+    def get(self, request, *args, **kwargs):
+        if _is_archive():
+            raise PermissionDenied("Not available in archive role.")
+        queryset = self.get_queryset()
+        serializer = SessionSerializer(queryset, many=True)
+        df = pd.DataFrame(serializer.data)
+        columns_dict = {
+            "session_label": "Session",
+            "group": "Group",
+            "microscope": "Microscope",
+            "user": "User",
+            "creation_time": "StartTime",
+            "last_update": "EndTime",
+            "session_type": "SessionType",
+            "grid_count": "#Grids",
+        }
+        df = df[list(columns_dict.keys())].rename(columns=columns_dict)
+        for cols in ["StartTime", "EndTime"]:
+            df[cols] = df[cols].str.split('.').str[0]
+            df[cols] = pd.to_datetime(df[cols], errors='coerce').dt.tz_localize(None)
+
+        response = HttpResponse(
+            content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        )
+        response["Content-Disposition"] = 'attachment; filename="sessions_history.xlsx"'
+        df.to_excel(response, index=False, engine="openpyxl")
+        return response
+
+
+class SessionDetailExportView(APIView):
+    """
+    Exports a single session using the existing project export function.
+    """
+    permission_classes = [IsAuthenticated, HasGroupPermission]
+
+    def get(self, request, session_id, *args, **kwargs):
+        if _is_archive():
+            raise PermissionDenied("Not available in archive role.")
+        session = get_object_or_404(ScreeningSession, pk=session_id)
+        self.check_object_permissions(request, session) 
+        tmp_dir = tempfile.mkdtemp(prefix=f"session_{session.session_id}_export_")
+        try:
+            zip_name = f"session_{session.date}_{session.session}"
+            zip_buffer = _build_session_zip(
+                            session.session_id, 
+                            tmp_dir)
+            response = HttpResponse(zip_buffer.read(), content_type="application/zip")
+            response["Content-Disposition"] = f'attachment; filename="{zip_name}.zip"'
+            return response
+        except EmptySessionError:
+                    return Response(
+                                {"detail": "No files were generated for this session."},
+                                status=status.HTTP_404_NOT_FOUND,
+                            )
+        except Exception:
+            logger.exception(f"export_session raised while exporting session {session_id}")
+            return Response(
+                        {"detail": "Export failed while generating session files."},
+                        status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    )
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+class SessionDeleteView(APIView):
+    """
+    Deletes a single ScreeningSession: removes associated files on disk,
+    then deletes the DB records. Restricted to the session's owner or staff.
+    """
+    permission_classes = [IsAuthenticated, HasGroupPermission]
+
+    def delete(self, request, session_id, *args, **kwargs):
+        if _is_archive():
+            raise PermissionDenied("Not available in archive role.")
+        session = get_object_or_404(ScreeningSession, pk=session_id)
+        self.check_object_permissions(request, session)
+
+        self._backup_session_before_delete(session)
+        session.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
+        
+
+    def _delete_session_files(self, session):
+        session_dir = Path(session.directory)
+        if session_dir.exists():
+            shutil.rmtree(session_dir)
+        else:
+            logger.warning(f"Session directory not found, skipping file removal: {session_dir}")
+
+    def _backup_session_before_delete(self, session):
+        """
+        Best-effort backup: writes a zip of the session's exported data into
+        settings.SESSION_BACKUP_DIR before deletion. Failures are logged, not
+        raised — deletion proceeds regardless, per policy.
+        """
+        backup_root = server_docker.SESSION_BACKUP_DIR
+        tmp_dir = tempfile.mkdtemp(prefix=f"session_{session.session_id}_backup_")
+        try:
+            buffer = _build_session_zip(session.session_id, tmp_dir)
+            backup_root.mkdir(parents=True, exist_ok=True)
+            name = f"session_{session.date}_{session.session}.zip"
+            backup_path = backup_root / name
+            with open(backup_path, "wb") as f:
+                f.write(buffer.read())
+            logger.info(f"Backed up session {session.pk} to {backup_path}")
+        except EmptySessionError:
+            logger.warning(
+                f"Session {session.pk} produced no files during pre-delete backup; "
+                "proceeding with deletion without a backup archive."
+            )
+        except Exception:
+            logger.exception(
+                f"Failed to back up session {session.pk} before deletion; "
+                "proceeding with deletion anyway per policy."
+            )
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)

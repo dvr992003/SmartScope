@@ -1,5 +1,9 @@
 
 const csrftoken = document.querySelector('[name=csrfmiddlewaretoken]').value
+let lastClickedHoleShapeId = null
+let mmHolePlaceholder = null
+let loadedSquareId = null
+let hmImageObserver = null
 
 function escapeRegExp(string) {
     return string.match(/(\d+)$/g); // $& means the whole matched string
@@ -127,9 +131,27 @@ $('#main').on("mousedown", '.legend', function () {
 
 $('#main').on('mousedown', '.showLegend', function () {
     console.log($(this), $(this).closest('.mapCard'))
-    $(this).closest('.mapCard').find('#legend, #scaleBar').toggleClass('d-none')
+    $(this).closest('.mapCard').find('#legend, #scaleBar').toggleClass('d-none');
+    $(this).toggleClass('active');
 })
 
+$('#main').on('mousedown', '.toggleNumbers', function () {
+    const $btn = $(this);
+    const $card = $btn.closest('.mapCard');
+    const prefix = $card.data('prefix');
+    const willBeActive = !$btn.hasClass('active');
+    $(`#${prefix}Text`).attr('visibility', willBeActive ? 'visible' : 'hidden');
+    $btn.toggleClass('active');
+});
+
+$('#main').on('mousedown', '.toggleShapes', function () {
+    const $btn = $(this);
+    const $card = $btn.closest('.mapCard');
+    const prefix = $card.data('prefix');
+    const willBeActive = !$btn.hasClass('active');
+    $(`#${prefix}Text, #${prefix}Shapes`).attr('visibility', willBeActive ? 'visible' : 'hidden');
+    $btn.toggleClass('active');
+});
 // $("#main").find(".hasTooltip").tooltip();
 
 
@@ -218,6 +240,10 @@ async function loadSquare(full_id, metaonly = false, display_type = null, method
     console.log('Loading Square:', full_id)
     if ($(`#${full_id}`).attr('status') != 'completed')
         return
+    if (full_id !== loadedSquareId) {
+        resetHolePanels()
+        loadedSquareId = full_id
+    }
 
     var url = `/api/squares/${full_id}/load/?format=json&display_type=${display_type}&method=${method}&metaonly=${metaonly}`
     console.log('URL:', url)
@@ -231,15 +257,45 @@ async function loadSquare(full_id, metaonly = false, display_type = null, method
 
 };
 
+function resetHolePanels() {
+    if (hmImageObserver) hmImageObserver.disconnect()
+    if (mmHolePlaceholder !== null) $('#mmHole').html(mmHolePlaceholder)
+    $('#Hole').empty()            // removes every high-mag card
+    $('#Hole_div').scrollLeft(0)  // only resets the tray's scroll position
+    lastClickedHoleShapeId = null
+}
+
 async function loadHole(id, metaonly = false) {
     let data = await fetchAsync(`/api/holes/${id}/load`, message=`Loading Hole ${id}`)
     $("#mmHole").html(data.card)
-    if (document.getElementById('Hole')) {
-        hm_data = await fetchAsync(`/api/holes/${id}/highmag/?squareMethod=${currentState['squareMethod']}`, message=`Loading high mag data.`)
-        $('#Hole').html(hm_data)
-        grabCuration()
-    }
+    hm_data = await fetchAsync(`/api/holes/${id}/highmag/?squareMethod=${currentState['squareMethod']}`, message=`Loading high mag data.`)
+    $('#Hole').html(hm_data)
+    lastClickedHoleShapeId = null
+    observeHighMagImages()
+    grabCuration()
 };
+
+// High-mag micrographs are rendered as <image data-href=...>; only fetch them once their card nears the visible tray.
+function observeHighMagImages() {
+    if (hmImageObserver) hmImageObserver.disconnect()
+    const images = document.querySelectorAll('#Hole image.lazyHm[data-href]')
+    const load = (img) => {
+        img.setAttribute('href', img.getAttribute('data-href'))
+        img.removeAttribute('data-href')
+    }
+    if (!('IntersectionObserver' in window)) {
+        images.forEach(load)
+        return
+    }
+    hmImageObserver = new IntersectionObserver((entries, observer) => {
+        for (const entry of entries) {
+            if (!entry.isIntersecting) continue
+            load(entry.target)
+            observer.unobserve(entry.target)
+        }
+    }, { root: document.getElementById('Hole_div'), rootMargin: '0px 100% 0px 100%' })
+    images.forEach(img => hmImageObserver.observe(img))
+}
 
 function grabCuration() {
     $('#Hole_div .holeCard').each(function () {
@@ -295,32 +351,49 @@ function rateGrid(el, gridId, value) {
     }
     const container = el.closest('.quality-controls');
     container.querySelectorAll('.quality-btn').forEach(btn => btn.classList.remove('active'));
-
+    
     apifetchAsync(url, { 'quality': value }, "PATCH", message=`Setting grid quality to ${value}`);
-
+    
     if (value != null) {
         el.classList.add('active');
     }
 }
 
+// --- Tab visibility ---
+function updateSwitchers(activeTabId) {
+    document.querySelectorAll('.tab-switchers').forEach(switcher => {
+        switcher.classList.toggle('d-none', switcher.dataset.tab !== activeTabId);
+    });
+}
+
+document.querySelectorAll('[data-bs-toggle="tab"]').forEach(tab => {
+    tab.addEventListener('shown.bs.tab', e => {
+        const activeTab = e.target.getAttribute('data-bs-target').replace('#', '');
+        updateSwitchers(activeTab);
+    });
+});
+
+// Show correct switchers on page load
+const activeTab = document.querySelector('[data-bs-toggle="tab"].active');
+if (activeTab) updateSwitchers(activeTab.getAttribute('data-bs-target').replace('#', ''));
+
+
 function hideSVG(el) {
-    let final = 'visible'
-    if (el.classList.contains('active')) {
-        final = 'hidden'
-        el.classList.remove('active')
-    } else {
-        el.classList.add('active')
+    const visibility = el.checked ? 'visible' : 'hidden'
+
+    if (el.dataset.action == 'Numbers') {
+        $('#atlasText,#squareText,#holeText').attr('visibility', visibility);
     }
-    if (el.value == 'Numbers') {
-        $('#atlasText,#squareText,#holeText').attr('visibility', final);
-    }
-    if (el.value == 'Labels') {
-        $('#atlasText,#squareText,#holeText,#atlasShapes,#squareShapes,#holeShapes').attr('visibility', final);
-    }
-    if (el.value == 'Legends') {
-        $('.legend').attr('visibility', final);
+    if (el.dataset.action == 'Labels') {
+        $('#atlasText,#squareText,#holeText,#atlasShapes,#squareShapes,#holeShapes').attr('visibility', visibility);
     }
 }
+
+document.querySelectorAll('.form-check-input[data-action]').forEach(input => {
+    input.addEventListener('change', function() {
+        hideSVG(this);
+    });
+});
 
 function hideSVGlabel(el, parentid) {
     elements = document.getElementById(parentid).getElementsByClassName(el.value);
@@ -425,16 +498,27 @@ $('#main').on('keyup', '#editNotesForm', delay(function (e) {
 }, 500));
 
 
-$('#main').on('submit', '#editNotesForm, #editGridForm', function (e) {
+$('#main').on('submit', '#editNotesForm', function (e) {
     let data = grabFormData(e)
     var url = `/api/grids/${currentState.grid_id}/`
     apifetchAsync(url, data, "PATCH", message=`Edit grid notes`)
 });
 
-$('#main').on('submit', '#editCollectionParamsForm', function (e) {
-    let data = grabFormData(e)
-    var url = `/api/grids/${currentState.grid_id}/editcollectionparams/`
-    apifetchAsync(url, data, "PATCH", message=`Changing grid collection parameters`)
+// $('#main').on('submit', '#editCollectionParamsForm', function (e) {
+//     let data = grabFormData(e)
+//     var url = `/api/grids/${currentState.grid_id}/editcollectionparams/`
+//     apifetchAsync(url, data, "PATCH", message=`Changing grid collection parameters`)
+// });
+
+
+document.addEventListener("pipelineSelected", (e) => {
+    const label = e.detail?.label;
+    if (label) document.getElementById("gridPreprocessingLabel").textContent = label;
+});
+
+document.addEventListener("protocolSelected", (e) => {
+    const label = e.detail?.label;
+    if (label) document.getElementById("gridProtocolLabel").textContent = label;
 });
 
 // $('#main').on('click', '#gridParamBtn', function (e) {
@@ -649,6 +733,21 @@ function populateReportHead() {
     var date = new Date(fullmeta.last_update)
     $('#gridLastUpdate').html(date.toLocaleString('en-CA', { 'localeMatcher': 'lookup', 'hour12': false }))
     $('#gridStatus').html(`${fullmeta.status}`)
+
+    const colorMap = {
+        'complete':  '#28a745',
+        'started':   'var(--bs-primary)',
+        'skipped':   'var(--bs-secondary)',
+        'error':     '#dc3545',
+        'aborting':  'var(--bs-red)',
+        'paused':    'var(--bs-orange)',
+    };
+    const color = colorMap[fullmeta.status] || 'var(--bs-secondary)';
+
+    $('#gridStatus').css('color', color).css('text-transform', 'uppercase');
+    $('#gridStatusIcon').css('color', color);
+    $('#gridStatusIcon').closest('.badge-pill').css('border-color', color).css('--pill-color', color);
+
     if (fullmeta.status == 'complete') {
         $('#stop-button').prop("disabled", true)
         $('#restart-button').prop("disabled", false)
@@ -674,8 +773,8 @@ async function reportMain() {
     popupsele = null
     hmSelection = null
     targetsSelection = []
-    let _zc = document.getElementById('zoomedContent')
-    zoomedContentCln = _zc ? _zc.cloneNode(true) : null
+    zoomedContentCln = document.getElementById('zoomedContent').cloneNode(true)
+    if (mmHolePlaceholder === null) mmHolePlaceholder = $('#mmHole').html()
     fullmeta = await loadMeta()
     populateReportHead()
     // renderCounts()
@@ -719,6 +818,63 @@ $('#main').on('mouseenter', ".holeCard", function (e) {
     hovered = []
 }
 );
+
+// Square-level: circle id matches .holeCard's hole_id attribute
+$('#main').on('mouseenter', '#squareShapes circle', function () {
+    highlightAndCenterHighMag($(this).attr('id'), 'hole_id')
+}).on('mouseleave', '#squareShapes circle', function () {
+    clearHighMagHighlight()
+})
+
+// Medium-mag: click a circle to center/highlight the matching high-mag card (circle id matches .holeCard id)
+$('#main').on('click', '#holeShapes circle', function (e) {
+    e.stopPropagation()
+    let id = this.id
+    if (!id) return
+    if (id === lastClickedHoleShapeId) {   // clicking the same circle again toggles off
+        lastClickedHoleShapeId = null
+        clearHighMagHighlight()
+        return
+    }
+    lastClickedHoleShapeId = id
+    highlightAndCenterHighMag(id, 'id')
+})
+
+function highlightAndCenterHighMag(holeId, matchAttr) {
+    let cards = $('#Hole .holeCard')
+    let matched = matchAttr === 'id'
+        ? cards.filter(`#${holeId}`)
+        : cards.filter(`[hole_id="${holeId}"]`)
+
+    if (matched.length === 0) return
+
+    cards.not(matched).removeClass('highmag-linked')
+    matched.addClass('highmag-linked')
+
+    let target = matched.get(0)
+    let index = cards.index(target)
+
+    let container = document.getElementById('Hole_div')
+
+    // measure the outer column wrapper, not the card itself, to include px-1 spacing
+    let targetColumn = target.closest('.col-12, [class*="col-"]') || target.parentElement
+    let slotWidth = targetColumn.getBoundingClientRect().width
+
+    let visibleCount = Math.max(1, Math.round(container.clientWidth / slotWidth))
+    let centerSlot = Math.floor(visibleCount / 2)
+
+    let desiredScroll = (index - centerSlot) * slotWidth
+    desiredScroll = Math.max(0, desiredScroll)
+
+    let maxScroll = container.scrollWidth - container.clientWidth
+    desiredScroll = Math.min(desiredScroll, maxScroll)
+
+    $(container).stop(true).animate({ scrollLeft: desiredScroll }, 300)
+}
+
+function clearHighMagHighlight() {
+    $('#Hole .holeCard').removeClass('highmag-linked')
+}
 
 function clickHole(elem) {
     selectElement(elem, holeSelection);
@@ -784,7 +940,7 @@ async function submitExtendLatticeForm() {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
-                'X-CSRFToken': csrftoken,
+                'X-CSRFToken': csrftoken, 
             },
             body: JSON.stringify(formData),
         });
@@ -810,6 +966,7 @@ async function submitExtendLatticeForm() {
 
 
 $('#main').on("mousedown", '#Square_div svg', function (event) {
+    if (isPanZoomActive(this.id)) return;
     if (event.shiftKey) {
         targetsSelection.push(SvgCoords(event))
         console.log(targetsSelection)
@@ -840,6 +997,7 @@ function clickSquare(elem) {
             return
         }
         currentState.square = elem.id;
+        delete currentState.hole
         clearSelection('hole')
         clearTargetsSelection()
         loadSquare(elem.id);
@@ -889,18 +1047,43 @@ function colorBISgroups() {
 
 }
 
+function closeCardZoom(card) {
+    let svg = card.find('svg')[0]
+    card.removeClass('popupFull')
+    card.find('.zoomIcon').removeClass("bi-zoom-out").addClass("bi-zoom-in")
+    if (svg) {
+        if (zoomState[svg.id]) {
+            resetZoomPan(svg.id)   // restore the actual viewBox before discarding state
+        }
+        delete zoomState[svg.id]
+        if (panZoomState.svgId === svg.id) {
+            panZoomState.enabled = false
+            panZoomState.svgId = null
+        }
+        card.find('.panZoomBtn').removeClass('active')
+        card.removeClass('panZoomActive')
+    }
+}
+
 $("#main").on('mousedown', '.zoomBtn', function () {
-    console.log('Click', $(this))
     let card = $(this).closest('.holeCard')
-    let icon = $(this).children('.zoomIcon')
-    console.log(card)
+
     if (card.hasClass('popupFull')) {
-        card.removeClass('popupFull')
-        icon.removeClass("bi-zoom-out").addClass("bi-zoom-in")
+        closeCardZoom(card)
         return
     }
+
+    $('.holeCard.popupFull').not(card).each(function () {
+        closeCardZoom($(this))
+    })
+
+    card.find('image.lazyHm[data-href]').each(function () {
+        this.setAttribute('href', this.getAttribute('data-href'))
+        this.removeAttribute('data-href')
+        if (hmImageObserver) hmImageObserver.unobserve(this)
+    })
     card.addClass('popupFull')
-    icon.removeClass("bi-zoom-in").addClass("bi-zoom-out")
+    card.find('.zoomIcon').removeClass("bi-zoom-in").addClass("bi-zoom-out")
 })
 
 function zoomOnOtherCard(elem, inc) {
@@ -928,7 +1111,7 @@ function scrollToOtherCard(inc) {
     let current_position = elem.scrollLeft()
     let new_position = current_position + elem_size * inc
     console.log('Moving by', elem_size, 'to', new_position)
-    elem.animate({'scrollLeft': new_position}, 500);
+    elem.animate({'scrollLeft': new_position}, 500); 
 }
 
 $(document).keydown(function(e){
@@ -946,7 +1129,7 @@ $(document).keydown(function(e){
         inc = -1
     }
     let elem = $('.holeCard.popupFull')
-
+    
     if (elem.length != 0) {
         zoomOnOtherCard(elem, inc)
         return
@@ -980,9 +1163,9 @@ function updateData(data) {
 
 /**
  * This code allows to draw a line over the "Square_im" element
- * inside the "square_div" container. It calculates and displays
+ * inside the "square_div" container. It calculates and displays 
  * the angle of the drawn line relative to the horizontal axis.
-
+ 
  Step 1: Capture mouse events on "square_im"
  Step 2: Draw a line dynamically and a horizontal reference axis
  Step 3: Compute the angle of rotation
@@ -994,7 +1177,7 @@ let isDrawing = false;
 let isDrawingEnabled = false;
 let timeoutId = null;
 
-// this code allows to draw over click of angleMeasure
+// this code allows to draw over click of angleMeasure 
 $(document).on("click", "#angleMeasure", function () {
     isDrawingEnabled = !isDrawingEnabled;
     console.log("Drawing Mode:", isDrawingEnabled);
@@ -1005,8 +1188,9 @@ $(document).on("click", "#angleMeasure", function () {
     }
 });
 
-// this code captures the starting coordinates on mouse down
+// this code captures the starting coordinates on mouse down 
 $('#main').on("mousedown", '#Square_div svg', function (event) {
+    if (isPanZoomActive(this.id)) return;
     if (!isDrawingEnabled) return;
 
     let svg = event.target.closest("svg");
@@ -1029,7 +1213,7 @@ $('#main').on("mousedown", '#Square_div svg', function (event) {
     line.setAttribute("stroke-width", "10");
     svg.appendChild(line);
 
-    // initiates horizontal reference line
+    // initiates horizontal reference line 
     let hAxis = document.createElementNS("http://www.w3.org/2000/svg", 'line');
     hAxis.setAttribute("id", "horizontalAxis");
     hAxis.setAttribute("x1", lineStartX);
@@ -1133,7 +1317,7 @@ function calculateAngleAnticlockwise(x1, y1, x2, y2) {
 // function to update arc, horizontal axis grows same as drawn line
 function updateArcPath(x1, y1, x2, y2) {
     let radius = 150; // Offset arc 150px away from center
-    let angle = calculateAngleAnticlockwise(x1, y1, x2, y2); //
+    let angle = calculateAngleAnticlockwise(x1, y1, x2, y2); // 
 
     // Extend horizontal axis dynamically to match drawn line length
     let hAxisLength = Math.abs(x2 - x1);
@@ -1155,21 +1339,21 @@ function updateArcPath(x1, y1, x2, y2) {
 function downloadPNG(element_id,image_name="downloaded-image") {
     const svg = document.getElementById(element_id);
     const svgData = new XMLSerializer().serializeToString(svg);
-
+  
     const svgBlob = new Blob([svgData], { type: "image/svg+xml;charset=utf-8" });
     const url = URL.createObjectURL(svgBlob);
-
+  
     const img = new Image();
     img.onload = function () {
       const canvas = document.createElement("canvas");
       canvas.width = svg.width.baseVal.value;
       canvas.height = svg.height.baseVal.value;
-
+  
       const ctx = canvas.getContext("2d");
       ctx.drawImage(img, 0, 0);
-
+  
       URL.revokeObjectURL(url); // Clean up
-
+  
       // Create a link to download the image
       const pngUrl = canvas.toDataURL("image/png");
       const downloadLink = document.createElement("a");
@@ -1177,7 +1361,7 @@ function downloadPNG(element_id,image_name="downloaded-image") {
       downloadLink.download = `${image_name}.png`;
       downloadLink.click();
     };
-
+  
     img.src = url;
   }
 
@@ -1197,38 +1381,6 @@ function clearExistingLines() {
     if (timeoutId) {
         clearTimeout(timeoutId);
         timeoutId = null;
-    }
-}
-
-async function downloadExport(gridId, filename) {
-    const btn = document.getElementById('exportBtn');
-    const label = btn.innerHTML;
-    btn.classList.add('disabled');
-    btn.innerHTML = 'Preparing…';
-    try {
-        const resp = await fetch(`/api/grids/${gridId}/export_optimized/`);
-        if (!resp.ok) throw new Error(resp.status);
-        const total = +resp.headers.get('Content-Length');
-        const reader = resp.body.getReader();
-        const chunks = [];
-        let received = 0;
-        while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            chunks.push(value);
-            received += value.length;
-            btn.innerHTML = total ? `Downloading ${Math.round(received / total * 100)}%`
-                                  : `Downloading ${(received / 1e6).toFixed(1)} MB`;
-        }
-        const url = URL.createObjectURL(new Blob(chunks));
-        const a = document.createElement('a');
-        a.href = url; a.download = filename; a.click();
-        URL.revokeObjectURL(url);
-    } catch (e) {
-        alert('Error during download: ' + e);
-    } finally {
-        btn.classList.remove('disabled');
-        btn.innerHTML = label;
     }
 }
 
