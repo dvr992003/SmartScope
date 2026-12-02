@@ -1,7 +1,8 @@
 {% load rest_framework %}
 {% load static %}
 <div id='report' class="container-fluid m-0 p-0">
-    <div class="d-flex flex-row align-items-center justify-content-end gap-3 px-0" style="height: 35px; background-color: rgb(33 37 41)">
+    <div class="d-flex flex-row align-items-center justify-content-end gap-3 px-0"
+         style="height: 35px; background-color: {% if isArchive %} rgb(51 46 43) {% else %} rgb(33 37 41) {% endif %};">
         <button id="toggleHeaderFooterBtn" class="btn btn-sm btn-link text-light p-0 px-1" type="button"
             data-bs-toggle="collapse" data-bs-target=".gridHeaderFooterCollapse"
             aria-expanded="true" aria-controls="gridCardHeader gridCardFooter"
